@@ -46,6 +46,8 @@ static uint32_t sppClient = 0;
 static volatile uint32_t sppOpened = 0;
 static volatile uint8_t sppChannel = 0;
 static bool secondConnectionAttempt = false;
+static esp_bd_addr_t aclRemote = {};
+static volatile bool aclConnected = false;
 static esp_spp_cb_t sppCallback = NULL;
 
 static EventGroupHandle_t sppEvents = NULL;
@@ -201,17 +203,23 @@ static void gapEvent(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) 
             if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) xEventGroupSetBits(gapEvents, BT_DISCOVERY_COMPLETED);
             else xEventGroupClearBits(gapEvents, BT_DISCOVERY_COMPLETED);
             break;
-        case ESP_BT_GAP_PIN_REQ_EVT: {
-            esp_bt_pin_code_t code;
-            if (param->pin_req.min_16_digit) {
-                memset(code, '0', ESP_BT_PIN_CODE_LEN);
-                esp_bt_gap_pin_reply(param->pin_req.bda, true, ESP_BT_PIN_CODE_LEN, code);
-            } else {
-                memcpy(code, "1234", 4);
-                esp_bt_gap_pin_reply(param->pin_req.bda, true, 4, code);
+        case ESP_BT_GAP_PIN_REQ_EVT:
+            DIVOOM_LOG("the bluetooth device asks for a pin, but none is configured");
+            esp_bt_gap_pin_reply(param->pin_req.bda, false, 0, NULL);
+            break;
+        case ESP_BT_GAP_AUTH_CMPL_EVT:
+            if (param->auth_cmpl.stat != ESP_BT_STATUS_SUCCESS) {
+                char message[96];
+                snprintf(message, sizeof(message), "bluetooth pairing failed with status %d, the pin might be wrong", (int)param->auth_cmpl.stat);
+                DIVOOM_LOG(message);
             }
             break;
-        }
+        case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
+            if (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
+                memcpy(aclRemote, param->acl_conn_cmpl_stat.bda, ESP_BD_ADDR_LEN);
+                aclConnected = true;
+            }
+            break;
         default:
             break;
     }
@@ -251,6 +259,22 @@ bool BluetoothSpp::begin(const char *name) {
 }
 
 /**
+ * checks whether a link key is stored for the given address
+*/
+static bool isBonded(const esp_bd_addr_t address) {
+    int count = esp_bt_gap_get_bond_device_num();
+    if (count <= 0) return false;
+
+    std::vector<uint8_t> bonded(count * ESP_BD_ADDR_LEN);
+    if (esp_bt_gap_get_bond_device_list(&count, reinterpret_cast<esp_bd_addr_t *>(bonded.data())) != ESP_OK) return false;
+
+    for (int i = 0; i < count; i++) {
+        if (memcmp(bonded.data() + i * ESP_BD_ADDR_LEN, address, ESP_BD_ADDR_LEN) == 0) return true;
+    }
+    return false;
+}
+
+/**
  * connects to the given address and channel
 */
 bool BluetoothSpp::connect(const BTAddress &address, uint16_t channel) {
@@ -263,7 +287,15 @@ bool BluetoothSpp::connect(const BTAddress &address, uint16_t channel) {
     xEventGroupClearBits(sppEvents, SPP_CLOSED);
     if (esp_spp_connect(ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE, ESP_SPP_ROLE_MASTER, channel, remote) != ESP_OK) return false;
 
-    return connected(SPP_READY_TIMEOUT);
+    bool success = connected(SPP_READY_TIMEOUT);
+
+    if (!success && aclConnected && memcmp(aclRemote, remote, ESP_BD_ADDR_LEN) == 0 && isBonded(remote)) {
+        DIVOOM_LOG("removing the bluetooth bond, the next attempt pairs anew");
+        esp_bt_gap_remove_bond_device(remote);
+    }
+    aclConnected = false;
+
+    return success;
 }
 
 /**
