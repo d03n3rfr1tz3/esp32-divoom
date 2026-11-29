@@ -28,8 +28,14 @@
     } frame_stream_t;
 
     typedef void (*frame_handler_t)(const uint8_t *buffer, size_t size);
+    typedef bool (*attempt_t)(void *context);
+    typedef void (*progressed_t)(void);
+
+    /** counts every step data takes towards the device */
+    extern volatile uint32_t transferProgress;
 
     unsigned long getElapsed(unsigned long compareMillis);
+    bool retryWhileProgressing(attempt_t attempt, void *context, const volatile uint32_t *progress, unsigned long timeout, progressed_t progressed);
 
     size_t getFrameSize(const uint8_t *buffer, size_t size);
     bool isFramePending(const uint8_t *buffer, size_t size);

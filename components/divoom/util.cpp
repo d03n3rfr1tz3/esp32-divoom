@@ -1,6 +1,8 @@
 
 #include "util.h"
 
+volatile uint32_t transferProgress = 0;
+
 /**
  * helper for calculating the elapsed time in milliseconds
 */
@@ -8,6 +10,27 @@ unsigned long getElapsed(unsigned long compareMillis) {
   unsigned long currentMillis = millis();
   unsigned long elapsedMillis = currentMillis - compareMillis;
   return elapsedMillis;
+}
+
+/**
+ * repeats the attempt for as long as the progress counter moves,
+ * gives up once it stood still for timeout milliseconds
+*/
+bool retryWhileProgressing(attempt_t attempt, void *context, const volatile uint32_t *progress, unsigned long timeout, progressed_t progressed) {
+    uint32_t seen = *progress;
+    unsigned long since = millis();
+
+    while (!attempt(context)) {
+        if (*progress != seen) {
+            seen = *progress;
+            since = millis();
+            if (progressed) progressed();
+        } else if (getElapsed(since) >= timeout) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 /**

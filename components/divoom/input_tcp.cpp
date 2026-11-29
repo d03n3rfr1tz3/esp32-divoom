@@ -10,6 +10,9 @@
 AsyncServer* tcpServer = nullptr;
 AsyncClient* tcpClients[TCP_MAX];
 
+#define TCP_QUEUE_SLICE   25
+#define TCP_QUEUE_TIMEOUT 2000
+
 static frame_stream_t frameStream;
 static unsigned long lastFrame = 0;
 
@@ -131,7 +134,13 @@ void TcpInput::data(void *arg, AsyncClient *client, void *data, size_t size) {
     dataPacket->size = size;
     memcpy(dataPacket->data, (uint8_t*)data, size);
 
-    if (xQueueSend(parsePacketQueue, (void*)&dataPacket, pdMS_TO_TICKS(2000)) == errQUEUE_FULL) {
+    // waits while the data moves on, the unacknowledged segment meanwhile throttles the sender.
+    // the async_tcp task is watched by the task watchdog, so the wait feeds it
+    bool queued = retryWhileProgressing([](void *packet) {
+        return xQueueSend(parsePacketQueue, packet, pdMS_TO_TICKS(TCP_QUEUE_SLICE)) == pdPASS;
+    }, &dataPacket, &transferProgress, TCP_QUEUE_TIMEOUT, []() { esp_task_wdt_reset(); });
+
+    if (!queued) {
         DIVOOM_LOG("tcp queue stayed full, dropping a packet");
         free(dataPacket);
     }
@@ -174,6 +183,8 @@ void TcpInput::queue(void *parameter) {
     for (;;) {
         data_packet_t* dataPacket;
         if (xQueueReceive(parsePacketQueue, &dataPacket, (TickType_t)25) == pdPASS) {
+            transferProgress++;
+
             // splitting along the frame structure sends every animation frame as a separate packet
             appendFrames(&frameStream, dataPacket->data, dataPacket->size, TcpInput::parse);
             free(dataPacket);

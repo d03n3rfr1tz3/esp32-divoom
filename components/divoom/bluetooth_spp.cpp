@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "platform.h"
+#include "util.h"
 
 #include "esp_bt.h"
 #include "esp_bt_main.h"
@@ -28,6 +29,7 @@
 #define BT_DISCOVERY_CANCEL_TIMEOUT 1000
 
 #define SPP_TX_QUEUE_SIZE     32
+#define SPP_TX_QUEUE_SLICE    25
 #define SPP_TX_QUEUE_TIMEOUT  1000
 #define SPP_TX_DONE_TIMEOUT   1000
 #define SPP_CONGESTED_TIMEOUT 1000
@@ -57,10 +59,14 @@ static size_t txLength = 0;
 static std::vector<BluetoothDevice> devices;
 
 /**
- * sends the collected tx buffer and waits for its acknowledgement
+ * sends the collected tx buffer and waits for its acknowledgement.
+ * each wait ends with the next event of the stack, so its timeout already measures a standstill
 */
 static bool txSend(void) {
-    if ((xEventGroupWaitBits(sppEvents, SPP_CONGESTED, pdFALSE, pdTRUE, SPP_CONGESTED_TIMEOUT / portTICK_PERIOD_MS) & SPP_CONGESTED) == 0) return false;
+    if ((xEventGroupWaitBits(sppEvents, SPP_CONGESTED, pdFALSE, pdTRUE, SPP_CONGESTED_TIMEOUT / portTICK_PERIOD_MS) & SPP_CONGESTED) == 0) {
+        DIVOOM_LOG("spp stayed congested, dropping a packet");
+        return false;
+    }
 
     if (!sppClient) {
         txLength = 0;
@@ -70,10 +76,19 @@ static bool txSend(void) {
     uint32_t elapsed = millis() - sppOpened;
     if (elapsed < SPP_OPEN_SETTLE) delay(SPP_OPEN_SETTLE - elapsed);
 
-    if (esp_spp_write(sppClient, txLength, txBuffer) != ESP_OK) return false;
+    if (esp_spp_write(sppClient, txLength, txBuffer) != ESP_OK) {
+        DIVOOM_LOG("spp write failed, dropping a packet");
+        return false;
+    }
     txLength = 0;
 
-    return xSemaphoreTake(txDone, SPP_TX_DONE_TIMEOUT / portTICK_PERIOD_MS) == pdTRUE;
+    if (xSemaphoreTake(txDone, SPP_TX_DONE_TIMEOUT / portTICK_PERIOD_MS) != pdTRUE) {
+        DIVOOM_LOG("spp write stayed unconfirmed, dropping the rest of a packet");
+        return false;
+    }
+
+    transferProgress++;
+    return true;
 }
 
 /**
@@ -102,6 +117,7 @@ static void txTask(void *parameter) {
         }
 
         free(packet);
+        transferProgress++;
     }
 }
 
@@ -333,7 +349,13 @@ size_t BluetoothSpp::write(const uint8_t *buffer, size_t size) {
     packet->len = size;
     memcpy(packet->data, buffer, size);
 
-    if (xQueueSend(txQueue, &packet, SPP_TX_QUEUE_TIMEOUT / portTICK_PERIOD_MS) != pdPASS) {
+    // waits while the tx task gets data out to the device
+    bool queued = retryWhileProgressing([](void *packet) {
+        return xQueueSend(txQueue, packet, SPP_TX_QUEUE_SLICE / portTICK_PERIOD_MS) == pdPASS;
+    }, &packet, &transferProgress, SPP_TX_QUEUE_TIMEOUT, NULL);
+
+    if (!queued) {
+        DIVOOM_LOG("spp queue stayed full, dropping a packet");
         free(packet);
         return 0;
     }
