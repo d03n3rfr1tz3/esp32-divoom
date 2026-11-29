@@ -238,6 +238,9 @@ void TcpInput::parse(const uint8_t *buffer, size_t size) {
         BTAddress address(bytes);
         BaseInput::forward(address.toString().c_str(), port);
         BluetoothOutput::setup(address, port);
+
+        const uint8_t confirm[1] = { 0x96 };
+        TcpInput::write(confirm, 1);
     }
 
     // recognize a raw statement and pass it into Output handlers
